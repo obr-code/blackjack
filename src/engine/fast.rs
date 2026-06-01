@@ -1,6 +1,7 @@
 use crate::blackjack::Action;
 use crate::blackjack::{Card, GameSettings};
 use crate::engine::traits::Engine;
+use crate::engine::chart;
 use fixed::types::extra::U63;
 use fixed::FixedU64;
 
@@ -11,7 +12,7 @@ pub trait CountTracker {
 	fn decrease(&mut self, rank: u8);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct EngineData {
 	bin: u16,
 }
@@ -105,12 +106,13 @@ impl EngineData {
 		}
 	}
 }
-#[derive(Clone, Copy)]
-pub struct X7_Engine {
+
+#[derive(Clone, Copy, Debug)]
+pub struct X7Engine {
 	data: EngineData,
-	ct: X7_CT,
+	ct: X7CountTracker,
 }
-impl Engine for X7_Engine {
+impl Engine for X7Engine {
 	fn player_hitted(&mut self, rank: u8) {
 		self.ct.decrease(rank);
 		self.data.player_score_add(rank);
@@ -122,11 +124,10 @@ impl Engine for X7_Engine {
 	fn action(&self) -> Action { // O(N^N)
 		let mut sum = 0;
 		for rank in 0..13 {
-			dbg!(self.ct.rank(rank));
 			sum += self.ct.rank(rank) as u64;
 		}
 
-		let hit   = self.hit_win_rate(sum);
+		let hit   = self.hit_win_rate(sum, 4);
 		let stand = self.stand_win_rate(sum);
 
 		if hit >= stand {
@@ -136,7 +137,7 @@ impl Engine for X7_Engine {
 		}
 	}
 	fn bet(&self) -> f64 {
-		return 0.0;
+		return 1.0;
 	}
 	fn new_round(&mut self) {
 		self.data.player_score_sub(self.data.player_score());
@@ -150,19 +151,20 @@ impl Engine for X7_Engine {
 		return Self::new(settings);
 	}
 }
-impl X7_Engine {
+impl X7Engine {
 	pub const fn new(settings: GameSettings) -> Self { // O(1)
 		return Self {
 			data: EngineData::new(settings),
-			ct: X7_CT::new(settings.deck as u8),
+			ct: X7CountTracker::new(settings.deck as u8),
 		};
 	}
 	pub fn update(&mut self, rank: u8) { // O(1)
 		self.ct.decrease(rank);
 	}
 
-	pub fn hit_win_rate(&self, sum: u64) -> Ratio { // O(N^N)
-		let mut numerator = Ratio::from_num(0);
+	pub fn hit_win_rate(&self, sum: u64, depth: u8) -> Ratio { // O(N^N)	
+		if depth == 0 { return Ratio::from_num(0.25); }
+		let mut ratio = Ratio::from_num(0.0);
 
 		for rank in 0..13 {
 			if self.ct.rank(rank) > 0 {
@@ -183,33 +185,64 @@ impl X7_Engine {
 						continue;
 					}
 				}
-
-				numerator += Ratio::from_num(self.ct.rank(rank))
-				* clone.hit_win_rate(sum-1).max(clone.stand_win_rate(sum-1));
+				ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64)) * (
+					if depth > 0 {
+						clone.hit_win_rate(sum-1, depth-1).max(clone.stand_win_rate(sum-1))
+					} else {
+						match clone.action_default() {
+							Action::Hit => clone.hit_win_rate(sum-1, depth-1),
+							Action::Stand => clone.stand_win_rate(sum-1),
+							Action::Surrender => {
+								if self.data.surrender() {
+									Ratio::from_num(0.25)
+								} else {
+									clone.hit_win_rate(sum-1, depth-1)
+								}
+							}
+						}
+					}
+				);
 			}
 		}
-		dbg!(sum);
-		return numerator / Ratio::from_num(sum);
+	
+		return ratio;
+	}
+
+	pub fn action_default(&self) -> Action {
+		if self.data.player_soft() { // SOFT
+			if self.data.player_score() >= 18 {
+				return Action::Stand;
+			} else if self.data.player_score() <= 12 {
+				return Action::Hit;
+			} else {
+				return chart::SOFT[(self.data.player_score()-13) as usize][((self.data.dealer_score()-1) % 10) as usize];
+			}
+		} else { // HARD
+			if self.data.player_score() >= 17 {
+				return Action::Stand;
+			} else if self.data.player_score() <= 8 {
+				return Action::Hit;
+			} else {
+				return chart::HARD[(self.data.player_score()-8) as usize][((self.data.dealer_score()-1) % 10) as usize];
+			}
+		}
 	}
 
 	pub fn stand_win_rate(&self, sum: u64) -> Ratio {
-
 		if self.data.dealer_score() > self.data.player_score() {
 			return Ratio::from_num(0.0);
-		} else if self.data.dealer_score() >= 17 {
-			if !(self.data.hit_on_soft_17()
-			&& self.data.dealer_score() == 17
-			&& self.data.dealer_soft()) {
-				if self.data.dealer_score() + if self.data.dealer_blackjack() {1} else {0}
-				== self.data.player_score() + if self.data.player_blackjack() {1} else {0} {
-					return Ratio::from_num(0.5);
-				} else {
-					return Ratio::from_num(1.0);
-				}
+		} else if self.data.dealer_score() > 17 
+		|| !(self.data.dealer_score() == 17
+		&& self.data.dealer_soft()
+		&& self.data.hit_on_soft_17()) {
+			if self.data.dealer_score() + if self.data.dealer_blackjack() {1} else {0}
+			== self.data.player_score() + if self.data.player_blackjack() {1} else {0} {
+				return Ratio::from_num(0.5);
+			} else {
+				return Ratio::from_num(1.0);
 			}
 		}
-
-		let mut numerator = Ratio::from_num(0);
+		let mut ratio = Ratio::from_num(0.0);
 
 		for rank in 0..13 {
 			if self.ct.rank(rank) > 0 {
@@ -227,23 +260,24 @@ impl X7_Engine {
 						clone.data.dealer_soft_set(false);
 						clone.data.dealer_score_sub(10);
 					} else {
-						numerator += Ratio::from_num(self.ct.rank(rank));
+						ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64));
 						continue;
 					}
 				}
-				numerator += self.stand_win_rate(sum - 1);
+
+				ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64)) * clone.stand_win_rate(sum - 1);
 			}
 		}
-		dbg!(sum);
-		return numerator / Ratio::from_num(sum);
+	
+		return ratio;
 	}
 }
 
-#[derive(Clone, Copy)]
-pub struct X7_CT { // 7-deck count-tracker
+#[derive(Clone, Copy, Debug)]
+pub struct X7CountTracker { // 7-deck count-tracker
 	bin: u64,
 }
-impl CountTracker for X7_CT {
+impl CountTracker for X7CountTracker {
 	fn rank(&self, rank: u8) -> u8 {
 		let mut count = self.bin;
 		count /= Self::PRECOMPUTED[rank as usize];
@@ -254,7 +288,7 @@ impl CountTracker for X7_CT {
 		self.bin -= Self::PRECOMPUTED[rank as usize];
 	}
 }
-impl X7_CT {
+impl X7CountTracker {
 	const PRECOMPUTED: [u64; 13] = [
 		30_u64.pow(0),
 		30_u64.pow(1),
@@ -275,7 +309,7 @@ impl X7_CT {
 
 		let mut bin = 0_u64;
 		let mut rank = 0; while rank < 13 {
-			bin = Self::PRECOMPUTED[rank as usize] * (x_deck as u64) * 4;
+			bin += Self::PRECOMPUTED[rank as usize] * (x_deck as u64) * 4;
 			rank += 1; 
 		}
 		return Self {

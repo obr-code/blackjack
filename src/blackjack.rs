@@ -7,7 +7,7 @@ use crate::utils::*;
 use crate::test::*;
 use crate::engine::{fast::*, slow::*, traits::*};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Contestant {
 	Player,
 	Dealer,
@@ -128,8 +128,8 @@ impl GameSettings {
 	}
 	pub const fn classical() -> Self {
 		return Self {
-			deck: 1,
-			penetration: 0, // (15 * 6 * 52) / 100,
+			deck: 6,
+			penetration: (15 * 6 * 52) / 100,
 			hit_on_soft_17: false,
 			surrender: false,
 		};
@@ -193,7 +193,7 @@ impl GameResult {
 	}
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
 	Hit,
 	Stand,

@@ -21,11 +21,12 @@ impl Test {
 			"1" => GameSettings::classical(),
 			_ => unreachable!(),
 		};
-		let mut engine = X7_Engine::new(settings);
+		let mut engine = X7Engine::new(settings);
+
 	
 		for _ in 0..occ {
 			let mut game = Game::new(settings);
-			engine = X7_Engine::new(settings);
+			engine = X7Engine::new(settings);
 
 			while settings.penetration < game.cards_left() {
 				let game_result = game.auto(&mut engine);
