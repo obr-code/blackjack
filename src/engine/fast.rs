@@ -29,6 +29,9 @@ impl EngineData {
 			bin,
 		};
 	}
+	pub const fn new_round(&mut self) {
+		return;
+	}
 	pub const fn player_score(&self) -> u8 {
 		return ((self.bin >> 0) & 0b11111) as u8;
 	}
@@ -66,16 +69,16 @@ impl EngineData {
 		return self.dealer_score() > 21;
 	}
 	pub const fn player_score_add(&mut self, x: u8) {
-		self.bin += (x << 0) as u16;
+		self.bin += (x as u16) << 0;
 	}
 	pub const fn dealer_score_add(&mut self, x: u8) {
-		self.bin += (x << 5) as u16;
+		self.bin += (x as u16) << 5;
 	}
 	pub const fn player_score_sub(&mut self, x: u8) {
-		self.bin -= (x << 0) as u16;
+		self.bin -= (x as u16) << 0;
 	}
 	pub const fn dealer_score_sub(&mut self, x: u8) {
-		self.bin -= (x << 5) as u16;
+		self.bin -= (x as u16) << 5;
 	}
 	pub const fn player_has_face_set(&mut self, b: bool) {
 		if b {
@@ -115,132 +118,63 @@ pub struct X7Engine {
 impl Engine for X7Engine {
 	fn player_hitted(&mut self, rank: u8) {
 		self.ct.decrease(rank);
-		self.data.player_score_add(rank);
+		self.data.player_score_add(Card::IDX[rank as usize].val);
+		if rank == 00 {
+			self.data.player_soft_set(true);
+		}
+		if rank >= 10 {
+			self.data.player_has_face_set(true);
+		}
+		if self.data.player_burst() {
+			if self.data.player_soft() {
+				self.data.player_score_sub(10);
+				self.data.player_soft_set(false);
+			}
+		}
 	}
 	fn dealer_hitted(&mut self, rank: u8) {
 		self.ct.decrease(rank);
-		self.data.dealer_score_add(rank);
+		self.data.dealer_score_add(Card::IDX[rank as usize].val);
+		if rank == 00 {
+			self.data.dealer_soft_set(true);
+		}
+		if rank >= 10 {
+			self.data.dealer_has_face_set(true);
+		}
+		if self.data.dealer_burst() {
+			if self.data.dealer_soft() {
+				self.data.dealer_score_sub(10);
+				self.data.dealer_soft_set(false);
+			}
+		}
 	}
-	fn action(&self) -> Action { // O(N^N)
+	fn action(&self, double: bool, split: bool) -> Action { // O(N^N)
+		// println!("dealer has {}", self.data.dealer_score());
 		let mut sum = 0;
 		for rank in 0..13 {
 			sum += self.ct.rank(rank) as u64;
 		}
 
-		let hit   = self.hit_win_rate(sum, 4);
-		let stand = self.stand_win_rate(sum);
+		let hit   = self.hit_win_rate(sum, 7).strict_to_num::<f64>();
+		let stand = self.stand_win_rate(sum, 7).strict_to_num::<f64>();
+		let double = if double {hit * 2.0 - 0.4} else {0.0};
+		let split = if split {
+			let mut clone = self.clone();
+			clone.data.player_score_sub(clone.data.player_score() >> 1);
+			// clone.hit_win_rate(sum, 7).max(self.stand_win_rate(sum, 7)).strict_to_num::<f64>()
+			0.0
+		} else {0.0};
 
-		if hit >= stand {
-			return Action::Hit;
-		} else {
-			return Action::Stand;
-		}
+		if hit >= stand && hit >= double && hit >= split {return Action::Hit;}
+		if stand >= double && stand >= split {return Action::Stand;}
+		if double >= split {return Action::Double;}
+		else {return Action::Split;}
 	}
+
 	fn bet(&self) -> f64 {
-		return 1.0;
-	}
-	fn new_round(&mut self) {
-		self.data.player_score_sub(self.data.player_score());
-		self.data.dealer_score_sub(self.data.dealer_score());
-		self.data.player_has_face_set(false);
-		self.data.dealer_has_face_set(false);
-		self.data.player_soft_set(false);
-		self.data.dealer_soft_set(false);
-	}
-	fn new(settings: GameSettings) -> Self { // O(1)
-		return Self::new(settings);
-	}
-}
-impl X7Engine {
-	pub const fn new(settings: GameSettings) -> Self { // O(1)
-		return Self {
-			data: EngineData::new(settings),
-			ct: X7CountTracker::new(settings.deck as u8),
-		};
-	}
-	pub fn update(&mut self, rank: u8) { // O(1)
-		self.ct.decrease(rank);
-	}
-
-	pub fn hit_win_rate(&self, sum: u64, depth: u8) -> Ratio { // O(N^N)	
-		if depth == 0 { return Ratio::from_num(0.25); }
-		let mut ratio = Ratio::from_num(0.0);
-
+		let mut sum = 0;
 		for rank in 0..13 {
-			if self.ct.rank(rank) > 0 {
-				let mut clone = self.clone();
-				clone.ct.decrease(rank);
-				clone.data.player_score_add(Card::IDX[rank as usize].val);
-				if rank == 00 {
-					clone.data.player_soft_set(true);
-				}
-				if rank >= 10 {
-					clone.data.player_has_face_set(true);
-				}
-				if clone.data.player_burst() {
-					if clone.data.player_soft() {
-						clone.data.player_soft_set(false);
-						clone.data.player_score_sub(10);
-					} else {
-						continue;
-					}
-				}
-				ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64)) * (
-					if depth > 0 {
-						clone.hit_win_rate(sum-1, depth-1).max(clone.stand_win_rate(sum-1))
-					} else {
-						match clone.action_default() {
-							Action::Hit => clone.hit_win_rate(sum-1, depth-1),
-							Action::Stand => clone.stand_win_rate(sum-1),
-							Action::Surrender => {
-								if self.data.surrender() {
-									Ratio::from_num(0.25)
-								} else {
-									clone.hit_win_rate(sum-1, depth-1)
-								}
-							}
-						}
-					}
-				);
-			}
-		}
-	
-		return ratio;
-	}
-
-	pub fn action_default(&self) -> Action {
-		if self.data.player_soft() { // SOFT
-			if self.data.player_score() >= 18 {
-				return Action::Stand;
-			} else if self.data.player_score() <= 12 {
-				return Action::Hit;
-			} else {
-				return chart::SOFT[(self.data.player_score()-13) as usize][((self.data.dealer_score()-1) % 10) as usize];
-			}
-		} else { // HARD
-			if self.data.player_score() >= 17 {
-				return Action::Stand;
-			} else if self.data.player_score() <= 8 {
-				return Action::Hit;
-			} else {
-				return chart::HARD[(self.data.player_score()-8) as usize][((self.data.dealer_score()-1) % 10) as usize];
-			}
-		}
-	}
-
-	pub fn stand_win_rate(&self, sum: u64) -> Ratio {
-		if self.data.dealer_score() > self.data.player_score() {
-			return Ratio::from_num(0.0);
-		} else if self.data.dealer_score() > 17 
-		|| !(self.data.dealer_score() == 17
-		&& self.data.dealer_soft()
-		&& self.data.hit_on_soft_17()) {
-			if self.data.dealer_score() + if self.data.dealer_blackjack() {1} else {0}
-			== self.data.player_score() + if self.data.player_blackjack() {1} else {0} {
-				return Ratio::from_num(0.5);
-			} else {
-				return Ratio::from_num(1.0);
-			}
+			sum += self.ct.rank(rank) as u64;
 		}
 		let mut ratio = Ratio::from_num(0.0);
 
@@ -265,11 +199,140 @@ impl X7Engine {
 					}
 				}
 
-				ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64)) * clone.stand_win_rate(sum - 1);
+				ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64)) * clone.hit_win_rate(sum-1, 6);
+			}
+		}
+	
+		if ratio >= 0.5 {
+			return 100.0;
+		} else {
+			return 1.0;
+		}
+	}
+	fn new_round(&mut self) {
+		self.data.player_score_sub(self.data.player_score());
+		self.data.dealer_score_sub(self.data.dealer_score());
+		self.data.player_has_face_set(false);
+		self.data.dealer_has_face_set(false);
+		self.data.player_soft_set(false);
+		self.data.dealer_soft_set(false);
+	}
+	fn new(settings: GameSettings) -> Self { // O(1)
+		return Self::new(settings);
+	}
+}
+impl X7Engine {
+	pub const fn new(settings: GameSettings) -> Self { // O(1)
+		return Self {
+			data: EngineData::new(settings),
+			ct: X7CountTracker::new(settings.deck as u8),
+		};
+	}
+	pub fn update(&mut self, rank: u8) { // O(1)
+		self.ct.decrease(rank);
+	}
+
+	pub fn hit_win_rate(&self, sum: u64, depth: u8) -> Ratio { // O(N^N)
+		if depth == 0 { return Ratio::from_num(0.5); }
+		let mut ratio = Ratio::from_num(0.0);
+
+		for rank in 0..13 {
+			if self.ct.rank(rank) > 0 {
+				let mut clone = self.clone();
+				clone.ct.decrease(rank);
+				clone.data.player_score_add(Card::IDX[rank as usize].val);
+				if rank == 00 {
+					clone.data.player_soft_set(true);
+				}
+				if rank >= 10 {
+					clone.data.player_has_face_set(true);
+				}
+				if clone.data.player_burst() {
+					if clone.data.player_soft() {
+						clone.data.player_soft_set(false);
+						clone.data.player_score_sub(10);
+					} else {
+						continue;
+					}
+				}
+				ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64)) * (
+					clone.hit_win_rate(sum-1, depth-1).max(clone.stand_win_rate(sum-1, depth-1))
+				);
 			}
 		}
 	
 		return ratio;
+	}
+
+	pub fn stand_win_rate(&self, sum: u64, depth: u8) -> Ratio {
+		if depth == 0 { return Ratio::from_num(0.5); }
+		let mut ratio = Ratio::from_num(0.0);
+
+		let dealer = self.data.dealer_score() + if self.data.dealer_blackjack() {1} else {0};
+		let player = self.data.player_score() + if self.data.player_blackjack() {1} else {0};
+		if dealer > player {
+			return Ratio::from_num(0.0);
+		} else if dealer > 17 {  // add hit on 17
+		// || self.data.dealer_score() == 17
+		// && !self.data.dealer_soft()
+		// || !self.data.hit_on_soft_17() {
+			if dealer == player {
+				return Ratio::from_num(0.5);
+			} else {
+				if player == 22 {
+					return Ratio::from_num(1.5);
+				} else {
+					return Ratio::from_num(1.0);
+				}
+			}
+		}
+
+		for rank in 0..13 {
+			if self.ct.rank(rank) > 0 {
+				let mut clone = self.clone();
+				clone.ct.decrease(rank);
+				clone.data.dealer_score_add(Card::IDX[rank as usize].val);
+				if rank == 00 {
+					clone.data.dealer_soft_set(true);
+				}
+				if rank >= 10 {
+					clone.data.dealer_has_face_set(true);
+				}
+				if clone.data.dealer_burst() {
+					if clone.data.dealer_soft() {
+						clone.data.dealer_soft_set(false);
+						clone.data.dealer_score_sub(10);
+					} else {
+						ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64));
+						continue;
+					}
+				}
+
+				ratio += Ratio::from_num((self.ct.rank(rank) as f64) / (sum as f64)) * clone.stand_win_rate(sum-1, depth-1);
+			}
+		}
+	
+		return ratio;
+	}
+
+	pub fn action_default(&self) -> Action {
+		if self.data.player_soft() { // SOFT
+			if self.data.player_score() >= 18 {
+				return Action::Stand;
+			} else if self.data.player_score() <= 12 {
+				return Action::Hit;
+			} else {
+				return chart::SOFT[(self.data.player_score()-13) as usize][((self.data.dealer_score()-1) % 10) as usize];
+			}
+		} else { // HARD
+			if self.data.player_score() >= 17 {
+				return Action::Stand;
+			} else if self.data.player_score() <= 8 {
+				return Action::Hit;
+			} else {
+				return chart::HARD[(self.data.player_score()-8) as usize][((self.data.dealer_score()-1) % 10) as usize];
+			}
+		}
 	}
 }
 

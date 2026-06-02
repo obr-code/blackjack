@@ -11,9 +11,7 @@ impl Test {
 		let mut player_win = 0;
 		let mut nobody_win = 0;
 
-		print!("\rcredit: ");
-		stdout().flush().unwrap();
-		let credit = input_while(|s| s.parse::<f64>().is_ok()).parse::<f64>().unwrap();
+		let mut credit = 0.0;
 
 		println!("\nsettings:\n\n\t0 -> manual\n\t1 -> classical\n");
 		let settings = match input_while(|input| input == "0" || input == "1").as_str() {
@@ -21,21 +19,20 @@ impl Test {
 			"1" => GameSettings::classical(),
 			_ => unreachable!(),
 		};
-		let mut engine = X7Engine::new(settings);
 
 	
 		for _ in 0..occ {
 			let mut game = Game::new(settings);
-			engine = X7Engine::new(settings);
+			let mut engine = X7Engine::new(settings);
 
-			while settings.penetration < game.cards_left() {
+			while settings.cut_card < game.cards_left() {
 				let game_result = game.auto(&mut engine);
 				match game_result.winner {
-					Contestant::Dealer => { dealer_win += 1; },
-					Contestant::Player => { player_win += 1; },
+					Contestant::Dealer => { dealer_win += 1; credit -= game.round.bet; },
+					Contestant::Player => { player_win += 1; credit += game.round.bet * if game_result.blackjack {1.5} else {1.0}; },
 					Contestant::Nobody => { nobody_win += 1; },
 				};
-				print!("\rplayer: {:?} - dealer: {:?} - nobody: {:?} - credit: -", player_win, dealer_win, nobody_win);
+				print!("\rplayer: {}\tdealer: {}\tnobody: {}\tcredit: {}", player_win, dealer_win, nobody_win, credit);
 				stdout().flush().unwrap();
 			}
 		}

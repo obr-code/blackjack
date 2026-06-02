@@ -3,6 +3,7 @@ use rand::thread_rng;
 use std::cmp::Ordering::*;
 use std::io::stdout;
 use std::io::Write;
+use crate::blackjack;
 use crate::utils::*;
 use crate::test::*;
 use crate::engine::{fast::*, slow::*, traits::*};
@@ -91,8 +92,10 @@ impl Deck52 {
 #[derive(Clone, Copy, Debug)]
 pub struct GameSettings {
 	pub deck: usize,
-	pub penetration: usize,
+	pub cut_card: usize,
+	pub blackjack_payout: f64,
 	pub hit_on_soft_17: bool,
+	pub double_split: bool,
 	pub surrender: bool,
 }
 impl GameSettings {
@@ -103,16 +106,27 @@ impl GameSettings {
 			input_while(|input| input.chars().all(|c| c.is_ascii_digit()))
 				.parse().unwrap()
 		};
-		let penetration = {
+		let cut_card = {
 			print!("\npenetration (%): ");
 			stdout().flush().unwrap();
+			100 - (input_while(|input| input.chars().all(|c| c.is_ascii_digit()))
+				.parse::<usize>().unwrap() * deck * 52) / 100 
+		};
+		let blackjack_payout = {
+			print!("\nblackjack payout (%): ");
+			stdout().flush().unwrap();
 			(input_while(|input| input.chars().all(|c| c.is_ascii_digit()))
-				.parse::<usize>().unwrap() * deck * 52) / 100
+				.parse::<usize>().unwrap() as f64) / 100.0
 		};
 		let hit_on_soft_17 = {
 				print!("\ndealer hit 17 ? (y/n): ");
 				stdout().flush().unwrap();
 				input_while(|input| input == "y" || input == "n") == "y"
+		};
+		let double_split = {
+			print!("\ndouble split available ? (y/n): ");
+			stdout().flush().unwrap();
+			input_while(|input| input == "y" || input == "n") == "y"
 		};
 		let surrender = {
 			print!("\nsurrender is available ? (y/n): ");
@@ -121,17 +135,21 @@ impl GameSettings {
 		};
 		return GameSettings {
 			deck,
-			penetration,
+			cut_card,
+			blackjack_payout,
 			hit_on_soft_17,
+			double_split,
 			surrender,
 		};
 	}
 	pub const fn classical() -> Self {
 		return Self {
 			deck: 6,
-			penetration: (15 * 6 * 52) / 100,
+			cut_card: (6*52*30)/100,
+			blackjack_payout: 1.5,
 			hit_on_soft_17: false,
-			surrender: false,
+			double_split: true,
+			surrender: true,
 		};
 	}
 }
@@ -198,6 +216,9 @@ pub enum Action {
 	Hit,
 	Stand,
 	Surrender,
+	Double,
+	Split,
+	DoubleSplit,
 }
 
 pub struct Game {
@@ -223,6 +244,9 @@ impl Game {
 	pub fn new_round(&mut self) {
 		self.round = Round::default();
 	}
+	pub fn double(&mut self) {
+		self.round.bet *= 2.0;
+	}
 	pub fn hit_player(&mut self) -> u8 {
 		let card = self.shoe.pop().unwrap();
 
@@ -247,10 +271,10 @@ impl Game {
 		
 		return card.rank;
 	}
-	pub fn player_bust(&self) -> bool {
+	pub fn player_burst(&self) -> bool {
 		return self.round.player_score > 21;
 	}
-	pub fn dealer_bust(&self) -> bool {
+	pub fn dealer_burst(&self) -> bool {
 		return self.round.dealer_score > 21;
 	}
 	pub fn player_blackjack(&self) -> bool {
@@ -267,20 +291,29 @@ impl Game {
 	}
 	pub fn auto(&mut self, engine: &mut impl Engine) -> GameResult {
 		self.new_round();
+		engine.new_round();
 
 		self.round.bet = engine.bet();
 		engine.dealer_hitted(self.hit_dealer());
 		engine.player_hitted(self.hit_player());
+		engine.player_hitted(self.hit_player());
 		
+		let mut flag = true;
 		// PLAYER
-		while engine.action() == Action::Hit {
+		while let action = engine.action(flag, flag) && action != Action::Stand {
+			if action == Action::Double {
+				self.double();
+			}
+			flag = false;
+			// println!("player hit {}", self.player_score());
 			engine.player_hitted(self.hit_player());
 
-			if self.player_bust() {
+			if self.player_burst() {
 				if self.round.player_soft {
 					self.round.player_score -= 10;
 					self.round.player_soft = false;
 				} else {
+					// println!("player burst a {}", self.player_score());
 					return GameResult {
 						winner: Contestant::Dealer,
 						blackjack: self.dealer_blackjack(),
@@ -288,6 +321,7 @@ impl Game {
 				}
 			}
 		}
+		// println!("player stand on {}", self.player_score());
 
 		// DEALER
 		let dealer_action = |game: &Self| -> Action {
@@ -303,15 +337,15 @@ impl Game {
 		};
 
 		while dealer_action(&self) == Action::Hit {
+			// println!("dealer hit {}", self.dealer_score());
 			engine.dealer_hitted(self.hit_dealer());
 
-			if self.dealer_bust() {
+			if self.dealer_burst() {
 				if self.round.dealer_soft {
 					self.round.dealer_score -= 10;
 					self.round.dealer_soft = false;
 				} else {
-					// print!("\ndealer bust: {:?}", self.dealer_score());
-					// stdout().flush().unwrap();
+					// println!("dealer burst a {}", self.dealer_score());
 					return GameResult {
 						winner: Contestant::Player,
 						blackjack: self.player_blackjack(),
@@ -319,6 +353,7 @@ impl Game {
 				}
 			}
 		};
+		// println!("dealer stand on {}", self.dealer_score());
 		// GAMERESULT
 		match ((self.player_score() + if self.player_blackjack() { 1 } else { 0 })
 		).cmp(&(self.dealer_score() + if self.dealer_blackjack() { 1 } else { 0 })
